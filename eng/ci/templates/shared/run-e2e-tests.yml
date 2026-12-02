@@ -89,14 +89,64 @@ steps:
     displayName: Check Docker availability
     name: dockerCheck
 
-  # The minimal agent image ships Docker Engine but not Compose. The Lang E2E
-  # fixture shells out to `docker compose`, so install the v2 plugin from the
-  # Ubuntu archive (reachable on the isolated agents).
+  # Compose 5.7.0 grants Bake access to the configured external Dockerfiles
+  # and build secrets while retaining filesystem entitlement checks.
   - script: |
-      if ! docker compose version >/dev/null 2>&1; then
-        echo "Docker Compose not found; installing docker-compose-v2..."
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends docker-compose-v2
+      set -euo pipefail
+      version=5.7.0
+      if ! buildx_output="$(docker buildx version)"; then
+        echo "Docker Buildx 0.37.2 or newer is required." >&2
+        exit 1
+      fi
+      read -r _ buildx_version _ <<< "$buildx_output"
+      buildx_version="${buildx_version#v}"
+      if [[ ! "$buildx_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.+~:-]+)?$ ]] ||
+         [[ "$buildx_version" =~ -(alpha|beta|rc|dev|pre) ]] ||
+         ! dpkg --compare-versions "$buildx_version" ge 0.37.2; then
+        echo "Docker Buildx 0.37.2 or newer is required; found $buildx_version." >&2
+        exit 1
+      fi
+      echo "$buildx_output"
+
+      case "$(uname -m)" in
+        x86_64)
+          arch=x86_64
+          sha256=7758048ad38e580f22559603312874fec8bb638d021a9e64182385fc17cc12a2
+          ;;
+        aarch64|arm64)
+          arch=aarch64
+          sha256=15861535d14e26555736b49376c95e14bfd94285366c8446bfac7156a972e76f
+          ;;
+        *)
+          echo "Unsupported architecture: $(uname -m)" >&2
+          exit 1
+          ;;
+      esac
+
+      docker_config="${DOCKER_CONFIG:-$HOME/.docker}"
+      mkdir -p "$docker_config/cli-plugins"
+      if [[ "$docker_config" != /* ]]; then
+        docker_config="$(cd "$docker_config" && pwd -P)"
+        export DOCKER_CONFIG="$docker_config"
+        printf '##vso[task.setvariable variable=DOCKER_CONFIG]%s\n' "$DOCKER_CONFIG"
+      fi
+      plugin_dir="$docker_config/cli-plugins"
+      download="$(mktemp "$(Agent.TempDirectory)/docker-compose.XXXXXX")"
+      trap 'rm -f "$download"' EXIT
+      curl --fail --location --show-error --retry 2 --connect-timeout 15 --max-time 120 \
+        "https://github.com/docker/compose/releases/download/v${version}/docker-compose-linux-${arch}" \
+        --output "$download"
+      printf '%s  %s\n' "$sha256" "$download" | sha256sum --check
+      install -m 0755 "$download" "$plugin_dir/docker-compose"
+      selected_plugin="$(docker info --format '{{range .ClientInfo.Plugins}}{{if eq .Name "compose"}}{{.Path}}{{end}}{{end}}')"
+      if [[ -z "$selected_plugin" || ! "$selected_plugin" -ef "$plugin_dir/docker-compose" ]]; then
+        echo "Docker did not select the verified Compose plugin: ${selected_plugin:-not found}" >&2
+        exit 1
+      fi
+      actual_version="$(docker compose version --short)"
+      if [ "${actual_version#v}" != "$version" ]; then
+        echo "Expected Docker Compose $version, found $actual_version" >&2
+        exit 1
       fi
       docker compose version
     displayName: Ensure Docker Compose is available
