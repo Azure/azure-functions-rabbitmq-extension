@@ -144,9 +144,7 @@ public class RabbitMQE2EFixture : IAsyncLifetime
         var (fileName, commandPrefix) = GetDockerComposeCommand();
         var arguments = new List<string>(commandPrefix);
         AddComposeFiles(arguments);
-        arguments.Add("up");
-        arguments.Add("-d");
-        arguments.Add("--build");
+        AddDockerComposeUpArguments(arguments, Environment.GetEnvironmentVariable("RABBITMQ_E2E_PREBUILT_IMAGES"));
 
         var psi = CreateProcessStartInfo(fileName, arguments, _dockerComposeDirectory);
 
@@ -161,9 +159,7 @@ public class RabbitMQE2EFixture : IAsyncLifetime
         var output = await outputTask;
         var error = await errorTask;
 
-        // The function app images are built here, so this is the only record of why a build
-        // step failed. Emit it before throwing, since the exception message alone is liable to
-        // be truncated by test reporters. Successful runs stay quiet.
+        // Emit Compose output before throwing because test reporters can truncate exceptions.
         if (_dockerComposeProcess.ExitCode != 0)
         {
             WriteComposeOutput(output, error);
@@ -173,6 +169,19 @@ public class RabbitMQE2EFixture : IAsyncLifetime
                 + $"{Environment.NewLine}--- stdout ---{Environment.NewLine}{output}"
                 + $"{Environment.NewLine}--- stderr ---{Environment.NewLine}{error}");
         }
+    }
+
+    internal static void AddDockerComposeUpArguments(List<string> arguments, string? prebuiltImages)
+    {
+        var usePrebuiltImages = false;
+        if (!string.IsNullOrEmpty(prebuiltImages) && !bool.TryParse(prebuiltImages, out usePrebuiltImages))
+        {
+            throw new InvalidOperationException("RABBITMQ_E2E_PREBUILT_IMAGES must be true or false.");
+        }
+
+        arguments.Add("up");
+        arguments.Add("-d");
+        arguments.Add(usePrebuiltImages ? "--no-build" : "--build");
     }
 
     private static void WriteComposeOutput(string output, string error)

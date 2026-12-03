@@ -1,14 +1,18 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Initialize', 'Finalize', 'Cleanup')]
+    [ValidateSet('Initialize', 'Finalize', 'Build', 'Cleanup')]
     [string] $Phase,
 
     [Parameter(Mandatory)]
     [string] $RepositoryRoot,
 
     [Parameter(Mandatory)]
-    [string] $OutputDirectory
+    [string] $OutputDirectory,
+
+    [string] $JavaImage,
+
+    [string] $PythonImage
 )
 
 Set-StrictMode -Version Latest
@@ -23,9 +27,13 @@ $outputDirectoryPath = [System.IO.Path]::GetFullPath($OutputDirectory)
 
 function Assert-SafeOutputDirectory {
     $root = [System.IO.Path]::GetPathRoot($outputDirectoryPath)
+    $relativeOutputPath = [System.IO.Path]::GetRelativePath($repositoryRootPath, $outputDirectoryPath)
+    $isOutsideRepository = [System.IO.Path]::IsPathRooted($relativeOutputPath) -or
+        $relativeOutputPath -eq '..' -or
+        $relativeOutputPath.StartsWith("..$([System.IO.Path]::DirectorySeparatorChar)", [System.StringComparison]::Ordinal)
     if ([string]::IsNullOrWhiteSpace($outputDirectoryPath) -or
         $outputDirectoryPath -eq $root -or
-        $outputDirectoryPath -eq $repositoryRootPath -or
+        -not $isOutsideRepository -or
         [System.IO.Path]::GetFileName($outputDirectoryPath) -ne 'rabbitmq cfs e2e') {
         throw "Unsafe CFS output directory '$outputDirectoryPath'."
     }
@@ -266,37 +274,59 @@ registry=$npmRegistry
             $pythonDockerfilePath `
             $true
 
-        $javaDockerfile = ConvertTo-YamlSingleQuotedString $javaDockerfilePath
-        $pythonDockerfile = ConvertTo-YamlSingleQuotedString $pythonDockerfilePath
-        $npmConfig = ConvertTo-YamlSingleQuotedString $npmConfigPath
-        $nugetConfig = ConvertTo-YamlSingleQuotedString $nugetConfigPath
-        $pipIndex = ConvertTo-YamlSingleQuotedString $pipIndexPath
+        $imageTag = [guid]::NewGuid().ToString('N')
+        $javaImageName = "rabbitmq-e2e-java:$imageTag"
+        $pythonImageName = "rabbitmq-e2e-python:$imageTag"
+        $javaImageYaml = ConvertTo-YamlSingleQuotedString $javaImageName
+        $pythonImageYaml = ConvertTo-YamlSingleQuotedString $pythonImageName
         Write-Utf8File $composeOverridePath @"
 services:
   java-app:
-    build:
-      dockerfile: $javaDockerfile
-      secrets:
-        - npmrc
-        - nuget_config
+    image: $javaImageYaml
+    pull_policy: never
   python-app:
-    build:
-      dockerfile: $pythonDockerfile
-      secrets:
-        - npmrc
-        - nuget_config
-        - pip_index_url
-
-secrets:
-  npmrc:
-    file: $npmConfig
-  nuget_config:
-    file: $nugetConfig
-  pip_index_url:
-    file: $pipIndex
+    image: $pythonImageYaml
+    pull_policy: never
 "@
 
         Set-AzurePipelinesVariable 'cfsDockerComposeOverride' $composeOverridePath
+        Set-AzurePipelinesVariable 'cfsDockerJavaImage' $javaImageName
+        Set-AzurePipelinesVariable 'cfsDockerPythonImage' $pythonImageName
+    }
+
+    'Build' {
+        if ([string]::IsNullOrWhiteSpace($JavaImage) -or [string]::IsNullOrWhiteSpace($PythonImage)) {
+            throw 'Both CFS language test image names are required.'
+        }
+
+        $npmConfigPath = Join-Path $outputDirectoryPath '.npmrc'
+        $nugetConfigPath = Join-Path $outputDirectoryPath 'NuGet.config'
+        $pipIndexPath = Join-Path $outputDirectoryPath 'pip-index-url'
+        $javaDockerfilePath = Join-Path $outputDirectoryPath 'java.Dockerfile'
+        $pythonDockerfilePath = Join-Path $outputDirectoryPath 'python.Dockerfile'
+        foreach ($path in @($npmConfigPath, $nugetConfigPath, $pipIndexPath, $javaDockerfilePath, $pythonDockerfilePath)) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+                throw "Required CFS Docker build file '$path' does not exist."
+            }
+        }
+
+        $commonSecrets = @(
+            '--secret', "id=npmrc,src=$npmConfigPath",
+            '--secret', "id=nuget_config,src=$nugetConfigPath"
+        )
+        $javaArguments = @('build', '--file', $javaDockerfilePath) + $commonSecrets +
+            @('--tag', $JavaImage, $repositoryRootPath)
+        & docker @javaArguments
+        if ($LASTEXITCODE -ne 0) {
+            throw "Java Docker image build failed with exit code $LASTEXITCODE."
+        }
+
+        $pythonArguments = @('build', '--file', $pythonDockerfilePath) + $commonSecrets +
+            @('--secret', "id=pip_index_url,src=$pipIndexPath", '--tag', $PythonImage, $repositoryRootPath)
+        & docker @pythonArguments
+        if ($LASTEXITCODE -ne 0) {
+            throw "Python Docker image build failed with exit code $LASTEXITCODE."
+        }
     }
 
     'Cleanup' {
