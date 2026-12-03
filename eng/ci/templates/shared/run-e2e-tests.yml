@@ -89,9 +89,7 @@ steps:
     displayName: Check Docker availability
     name: dockerCheck
 
-  # The minimal agent image ships Docker Engine but not Compose. The Lang E2E
-  # fixture shells out to `docker compose`, so install the v2 plugin from the
-  # Ubuntu archive (reachable on the isolated agents).
+  # The minimal agent image ships Docker Engine but not Compose.
   - script: |
       if ! docker compose version >/dev/null 2>&1; then
         echo "Docker Compose not found; installing docker-compose-v2..."
@@ -162,6 +160,25 @@ steps:
       # Disable it; CI agents are ephemeral, so container cleanup is not needed.
       TESTCONTAINERS_RYUK_DISABLED: 'true'
 
+  # Build directly because Compose Bake cannot read the temporary CFS files.
+  - task: PowerShell@2
+    displayName: Build CFS language test images
+    condition: and(succeeded(), eq(variables['dockerAvailable'], 'true'))
+    inputs:
+      pwsh: true
+      targetType: inline
+      script: |
+        & "$(Build.SourcesDirectory)/eng/ci/scripts/prepare-cfs-docker-build.ps1" `
+          -Phase Build `
+          -RepositoryRoot "$(Build.SourcesDirectory)" `
+          -OutputDirectory "$(cfsTempDirectory)" `
+          -JavaImage "$(cfsDockerJavaImage)" `
+          -PythonImage "$(cfsDockerPythonImage)"
+    env:
+      DOCKER_BUILDKIT: 1
+      DOCKER_HOST: unix:///var/run/docker.sock
+      BUILDKIT_PROGRESS: plain
+
   - task: DotNetCoreCLI@2
     displayName: Run Multi-Language E2E Tests (Java/Python)
     condition: and(succeeded(), eq(variables['dockerAvailable'], 'true'))
@@ -172,6 +189,7 @@ steps:
       publishTestResults: true
     env:
       CFS_DOCKER_COMPOSE_OVERRIDE: $(cfsDockerComposeOverride)
+      RABBITMQ_E2E_PREBUILT_IMAGES: 'true'
       DOCKER_BUILDKIT: 1
       DOCKER_HOST: unix:///var/run/docker.sock
       # Surface the full docker build output so image build failures are diagnosable.
